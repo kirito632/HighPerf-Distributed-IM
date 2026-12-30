@@ -3,6 +3,7 @@ project(FullStackProject LANGUAGES CXX)
 
 option(BUILD_TESTING "Build the unit-test tree" OFF)
 option(IM_WITH_OPENTELEMETRY "Build OpenTelemetry OTLP tracing support" OFF)
+option(IM_BUILD_QT_CLIENT "Build Qt desktop ChatClient" OFF)
 include(CTest)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -200,6 +201,10 @@ add_subdirectory(ChatServer)
 add_subdirectory(ChatServer2)
 add_subdirectory(GateServer)
 add_subdirectory(StatusServer)
+
+if(IM_BUILD_QT_CLIENT)
+  add_subdirectory(ChatClient)
+endif()
 
 # function(collect_sources DIR OUT_VAR)
 #   file(GLOB _SRCS "${DIR}/*.cpp" "${DIR}/*.cc" "${DIR}/*.cxx")

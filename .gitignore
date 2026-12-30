@@ -93,3 +93,10 @@ deploy/nginx/certs/
 # Local secrets: VerifyServer SMTP/database credentials
 VerifyServer/config.json
 VerifyServer/node_modules/
+
+# Qt ChatClient local builds and SQLite files
+ChatClient/build*/
+*.pro.user
+*.db
+*.db-wal
+*.db-shm

@@ -1,6 +1,18 @@
 <RCC>
     <qresource prefix="/">
-        <file>image/eye.png</file>
-        <file>image/eye-off.png</file>
+        <file>styles/light.qss</file>
+        <file>styles/dark.qss</file>
+        <file>icons/chat.svg</file>
+        <file>icons/contacts.svg</file>
+        <file>icons/add_friend.svg</file>
+        <file>icons/search.svg</file>
+        <file>icons/sun.svg</file>
+        <file>icons/moon.svg</file>
+        <file>icons/settings.svg</file>
+        <file>icons/emoji.svg</file>
+        <file>icons/eye.svg</file>
+        <file>icons/eye_off.svg</file>
+        <file>icons/send.svg</file>
+        <file>icons/logout.svg</file>
     </qresource>
 </RCC>
