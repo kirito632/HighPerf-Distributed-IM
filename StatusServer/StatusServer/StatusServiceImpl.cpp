@@ -2,15 +2,15 @@
 #include "ConfigMgr.h"
 #include "const.h"
 #include "RedisMgr.h"
-
-#include <boost/uuid/uuid.hpp>
-#include <boost/uuid/uuid_generators.hpp>
-#include <boost/uuid/uuid_io.hpp>
+#include "EtcdRegistry.h"
 
 #include <algorithm>
 #include <climits>
+#include <cstdlib>
 #include <sstream>
+#include <string>
 #include <cctype>
+#include <vector>
 #include<grpc/grpc.h>
 
 // 辅助函数：去除字符串首尾的空白字符
@@ -21,33 +21,42 @@ static inline std::string trim(const std::string& s) {
     return s.substr(l, r - l);
 }
 
-// 生成唯一的UUID字符串
-// 
-// 返回值：
-//   返回一个UUID字符串（例如："12345678-1234-1234-1234-123456789abc"）
-// 
-// 用途：
-//   用作用户登录token，保证唯一性
-std::string generate_unique_string() {
-    boost::uuids::uuid uuid = boost::uuids::random_generator()();
-    return to_string(uuid);
+namespace {
+
+// etcd 开关：配置文件默认关闭，测试时用 IM_ETCD_ENABLED=1 打开。
+bool EtcdEnabled() {
+    const char* override_value = std::getenv("IM_ETCD_ENABLED");
+    if (override_value) {
+        return std::string(override_value) == "true" ||
+               std::string(override_value) == "1";
+    }
+    return ConfigMgr::Inst()["Feature"]["EtcdEnabled"] == "true";
 }
 
-// 插入用户token到Redis
-// 
-// 参数：
-//   - uid: 用户ID
-//   - token: 认证令牌
-// 
-// 实现逻辑：
-//   1. 构造Redis键：USERTOKENPREFIX + uid
-//   2. 将token存储到Redis中
-void StatusServiceImpl::insertToken(int uid, std::string token)
-{
-    std::string uid_str = std::to_string(uid);
-    std::string token_key = USERTOKENPREFIX + uid_str;
-    RedisMgr::GetInstance()->Set(token_key, token);
-    std::cout << "[insertToken] uid=" << uid << " key=" << token_key << " token=" << token << std::endl;
+std::string EtcdEndpoint() {
+    const std::string configured = ConfigMgr::Inst()["Etcd"]["Endpoints"];
+    if (!configured.empty()) return configured;
+    const char* env = std::getenv("IM_ETCD_ENDPOINT");
+    return env && *env ? std::string(env) : "http://127.0.0.1:12379";
+}
+
+}  // namespace
+
+bool StatusServiceImpl::checkInternal(ServerContext* context) {
+    auto& cfg = ConfigMgr::Inst();
+    auto internal_cfg = cfg["Internal"];
+    const std::string expected = internal_cfg["Token"];
+    if (expected.empty()) {
+        std::cerr << "[InternalAuth] Internal.Token is not configured\n";
+        return false;
+    }
+    const auto& metadata = context->client_metadata();
+    const auto it = metadata.find("x-internal-token");
+    if (it == metadata.end()) {
+        return false;
+    }
+    const std::string supplied(it->second.data(), it->second.size());
+    return supplied == expected;
 }
 
 // 获取可用的ChatServer（负载均衡算法）
@@ -71,15 +80,43 @@ ChatServer StatusServiceImpl::getChatServer()
     ChatServer best;
     bool initialized = false;
 
-    // 检查服务器列表是否为空
-    if (_servers.empty()) {
-        std::cerr << "[getChatServer] _servers is empty\n";
+    // 优先使用 etcd 注册中心；没有实例或 etcd 不可用时回退到配置文件。
+    std::vector<ChatServer> candidates;
+    if (EtcdEnabled()) {
+        std::vector<im::registry::ServiceInstance> instances;
+        std::string discovery_error;
+        if (im::registry::Discover(EtcdEndpoint(), "chatserver", instances,
+                                   discovery_error)) {
+            for (const auto& instance : instances) {
+                ChatServer server;
+                server.name = instance.id;
+                server.host = instance.host;
+                server.port = std::to_string(instance.port);
+                server.con_count = INT_MAX;
+                candidates.push_back(server);
+            }
+            std::cout << "[getChatServer] etcd discovered " << candidates.size()
+                      << " chatserver instance(s)" << std::endl;
+        }
+        else {
+            std::cerr << "[getChatServer] etcd discovery failed: "
+                      << discovery_error << ", falling back to config" << std::endl;
+        }
+    }
+
+    if (candidates.empty()) {
+        for (const auto& kv : _servers) {
+            candidates.push_back(kv.second);
+        }
+    }
+
+    if (candidates.empty()) {
+        std::cerr << "[getChatServer] no chatserver available\n";
         return best;
     }
 
-    // 遍历所有ChatServer，选择连接数最少的
-    for (auto& kv : _servers) {
-        ChatServer s = kv.second;
+    // 遍历候选服务器，选择连接数最少的
+    for (auto& s : candidates) {
 
         // 从 Redis 读取当前服务器的登录记录数
         std::string count_str = RedisMgr::GetInstance()->HGet(LOGIN_COUNT, s.name);
@@ -103,8 +140,8 @@ ChatServer StatusServiceImpl::getChatServer()
     }
 
     // 如果所有 server 的 con_count 都是 INT_MAX，表示 Redis 没有记录，也返回第一台服务器（验证不会返回空）
-    if (!initialized && !_servers.empty()) {
-        best = _servers.begin()->second;
+    if (!initialized) {
+        best = candidates.front();
     }
 
     std::cout << "[getChatServer] selected name=" << best.name << " host=" << best.host
@@ -126,6 +163,9 @@ ChatServer StatusServiceImpl::getChatServer()
 //   5. 返回ChatServer的host、port和token
 Status StatusServiceImpl::GetChatServer(ServerContext* context, const GetChatServerReq* request, GetChatServerRsp* reply)
 {
+    if (!checkInternal(context)) {
+        return Status(grpc::StatusCode::UNAUTHENTICATED, "missing internal token");
+    }
     std::cout << "[GetChatServer] called with uid=" << request->uid() << std::endl;
 
     // 选择一个负载最轻的ChatServer
@@ -143,62 +183,26 @@ Status StatusServiceImpl::GetChatServer(ServerContext* context, const GetChatSer
         return Status::OK;
     }
 
-    // 设置返回信息
+    // 设置返回信息；认证由 Gate 签发 JWT，Status 不再生成 token
     reply->set_host(server.host);
     reply->set_port(server.port);
     reply->set_error(ErrorCodes::Success);
 
-    // 生成唯一的token并存储到Redis
-    std::string token = generate_unique_string();
-    reply->set_token(token);
-    insertToken(request->uid(), token);
-
-    std::cout << "[GetChatServer] reply set host=" << server.host << " port=" << server.port << " token=" << token << "\n";
+    std::cout << "[GetChatServer] reply set host=" << server.host << " port=" << server.port << std::endl;
     return Status::OK;
 }
 
 // 用户登录验证（gRPC方法实现）
 // 
 // 功能：
-//   验证用户的token是否有效
-// 
-// 实现逻辑：
-//   1. 从Redis读取用户对应的token（key = USERTOKENPREFIX + uid）
-//   2. 比较请求中的token和Redis中的token
-//   3. 如果匹配，返回成功；否则返回失败
-// 
-// 使用场景：
-//   ChatServer在用户连接时调用此接口验证token
+//   旧 UUID token 校验接口；现在认证由 ChatServer 本地 JWT 完成。
+//   该接口保留只为 proto 兼容，始终返回 TokenInvalid。
 Status StatusServiceImpl::Login(ServerContext* context, const message::LoginReq* request, message::LoginRsp* reply)
 {
-    auto uid = request->uid();
-    auto token = request->token();
-
-    // 构造Redis键
-    std::string uid_str = std::to_string(uid);
-    std::string token_key = USERTOKENPREFIX + uid_str;
-    std::string token_value;
-
-    // 从Redis读取token
-    bool got = RedisMgr::GetInstance()->Get(token_key, token_value);
-    if (!got) {
-        std::cerr << "[Login] token not found in redis for uid=" << uid << " key=" << token_key << std::endl;
-        reply->set_error(ErrorCodes::TokenInvalid);
-        return Status::OK;
+    if (!checkInternal(context)) {
+        return Status(grpc::StatusCode::UNAUTHENTICATED, "missing internal token");
     }
-
-    // 比较token
-    if (token_value != token) {
-        std::cerr << "[Login] token mismatch for uid=" << uid << " expected=" << token_value << " got=" << token << std::endl;
-        reply->set_error(ErrorCodes::TokenInvalid);
-        return Status::OK;
-    }
-
-    // 验证成功
-    reply->set_error(ErrorCodes::Success);
-    reply->set_uid(uid);
-    reply->set_token(token);
-    std::cout << "[Login] success for uid=" << uid << std::endl;
+    reply->set_error(ErrorCodes::TokenInvalid);
     return Status::OK;
 }
 

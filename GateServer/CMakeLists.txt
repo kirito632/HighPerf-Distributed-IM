@@ -29,6 +29,9 @@ target_link_libraries(gate_server PRIVATE
     OpenSSL::Crypto
     Threads::Threads
     Boost::system Boost::filesystem
+    im_auth
+    im_metrics
+    im_tracing
 )
 
 if(HIREDIS_TARGET)

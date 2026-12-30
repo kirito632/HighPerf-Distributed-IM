@@ -1,5 +1,6 @@
 #pragma once
 #include"const.h"
+#include "Tracing.h"
 
 // HTTP连接类：处理单个HTTP客户端连接
 // 
@@ -27,6 +28,15 @@ public:
     // 获取TCP套接字引用
     tcp::socket& GetSocket() {
         return _socket;
+    }
+
+    int GetAuthUid() const { return _auth_uid; }
+    void SetAuthUid(int uid) { _auth_uid = uid; }
+
+    std::string GetClientIp() const {
+        boost::system::error_code ec;
+        const auto endpoint = _socket.remote_endpoint(ec);
+        return ec ? std::string("unknown") : endpoint.address().to_string();
     }
 
 private:
@@ -64,6 +74,10 @@ private:
 
     // GET请求的查询参数映射表
     std::unordered_map<std::string, std::string> _get_params;
+
+    // 鉴权中间件写入的当前登录 uid；0 表示未鉴权/兼容模式
+    int _auth_uid = 0;
+    std::unique_ptr<im::tracing::Span> _trace_span;
 };
 
 

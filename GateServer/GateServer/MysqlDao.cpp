@@ -165,7 +165,18 @@ bool MysqlDao::UpdatePwdByEmail(const std::string& email, const std::string& new
         pstmt->setString(2, email);
         int updateCount = pstmt->executeUpdate();
         std::cout << "[MysqlDao] UpdatePwdByEmail updated rows: " << updateCount << std::endl;
-        return updateCount > 0;
+        if (updateCount > 0) return true;
+        // MySQL executeUpdate 返回实际被修改的行数，不是匹配到的行数。
+        // 如果新旧密码相同返回 0，不代表 email 不存在，需要 SELECT 确认。
+        {
+            std::unique_ptr<sql::PreparedStatement> checkStmt(
+                con->prepareStatement("SELECT 1 FROM user WHERE email = ?"));
+            checkStmt->setString(1, email);
+            std::unique_ptr<sql::ResultSet> rs(checkStmt->executeQuery());
+            bool exists = rs->next();
+            std::cout << "[MysqlDao] UpdatePwdByEmail: updateCount=0, email_exists=" << exists << std::endl;
+            return exists;
+        }
     }
     catch (sql::SQLException& e) {
         std::cerr << "[MysqlDao] SQLException in UpdatePwdByEmail: " << e.what() << std::endl;
@@ -604,11 +615,6 @@ bool MysqlDao::CheckPwd(const std::string& email, const std::string& pwd, UserIn
             std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             return s;
             };
-        auto is_hex64 = [](const std::string& s) {
-            if (s.size() != 64) return false;
-            for (unsigned char c : s) if (!std::isxdigit(c)) return false;
-            return true;
-            };
 
         std::string db_pwd_norm = to_lower_copy(rtrim_copy(origin_pwd));
         std::string incoming = pwd;
@@ -617,11 +623,11 @@ bool MysqlDao::CheckPwd(const std::string& email, const std::string& pwd, UserIn
         std::string incoming_hashed = sha256_hex(incoming);
         std::string incoming_hashed_trim = sha256_hex(incoming_trim);
 
+        // Only the hash of the supplied plaintext may match the stored hash.
+        // Accepting the stored hash itself as the password (pass-the-hash) is
+        // intentionally not supported: a leaked database hash must not become
+        // a login credential.
         if (to_lower_copy(incoming_hashed) == db_pwd_norm || to_lower_copy(incoming_hashed_trim) == db_pwd_norm) {
-            return true;
-        }
-
-        if (is_hex64(incoming) && to_lower_copy(incoming) == db_pwd_norm) {
             return true;
         }
 

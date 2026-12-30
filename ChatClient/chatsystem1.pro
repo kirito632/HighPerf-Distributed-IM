@@ -1,82 +1,76 @@
-QT       += core gui network sql
+QT       += core gui network sql svg
 
 greaterThan(QT_MAJOR_VERSION, 4): QT += widgets
 
 CONFIG += c++17
 
 DESTDIR = ./bin
+INCLUDEPATH += $$PWD
 
-# You can make your code fail to compile if it uses deprecated APIs.
-# In order to do so, uncomment the following line.
-#DEFINES += QT_DISABLE_DEPRECATED_BEFORE=0x060000    # disables all the APIs deprecated before Qt 6.0.0
+win32 {
+    LIBS += -lws2_32
+}
 
 SOURCES += \
-    addfrienddialog.cpp \
-    chatbubble.cpp \
-    chatdialog.cpp \
-    forgetdialog.cpp \
-    friendmanager.cpp \
-    global.cpp \
-    httpmgr.cpp \
-    logindialog.cpp \
     main.cpp \
-    mainwindow.cpp \
-    messagelistview.cpp \
-    regdialog.cpp \
-    sidebarbutton.cpp \
-    tcpmgr.cpp \
-    timerbtn.cpp \
-    usermgr.cpp \
-    localdb.cpp
+    core/apiclient.cpp \
+    core/appcontroller.cpp \
+    core/chatcontroller.cpp \
+    core/contactrepository.cpp \
+    core/localdb.cpp \
+    core/tcpclient.cpp \
+    core/thememanager.cpp \
+    models/messageitemdelegate.cpp \
+    models/messagelistmodel.cpp \
+    models/sessionitemdelegate.cpp \
+    models/sessionlistmodel.cpp \
+    ui/addfrienddialog.cpp \
+    ui/authwindow.cpp \
+    ui/chatpane.cpp \
+    ui/contactspane.cpp \
+    ui/mainwindow.cpp \
+    ui/widgets/emojipicker.cpp \
+    ui/widgets/inlinebanner.cpp \
+    ui/widgets/sidebarbutton.cpp \
+    ui/widgets/timerbtn.cpp
 
 HEADERS += \
-    QObjectSingleton.h \
-    addfrienddialog.h \
-    chatbubble.h \
-    chatdialog.h \
-    forgetdialog.h \
-    friendmanager.h \
     global.h \
-    httpmgr.h \
-    logindialog.h \
-    mainwindow.h \
-    messagelistview.h \
-    regdialog.h \
-    sidebarbutton.h \
-    singleton.h \
-    tcpmgr.h \
-    timerbtn.h \
-    usermgr.h \
-    localdb.h
-
-FORMS += \
-    forgetdialog.ui \
-    logindialog.ui \
-    mainwindow.ui \
-    regdialog.ui
-
-# Default rules for deployment.
-qnx: target.path = /tmp/$${TARGET}/bin
-else: unix:!android: target.path = /opt/$${TARGET}/bin
-!isEmpty(target.path): INSTALLS += target
+    core/apiclient.h \
+    core/appcontroller.h \
+    core/chatcontroller.h \
+    core/contactrepository.h \
+    core/localdb.h \
+    core/tcpclient.h \
+    core/thememanager.h \
+    models/messageitemdelegate.h \
+    models/messagelistmodel.h \
+    models/sessionitemdelegate.h \
+    models/sessionlistmodel.h \
+    ui/addfrienddialog.h \
+    ui/authwindow.h \
+    ui/chatpane.h \
+    ui/contactspane.h \
+    ui/mainwindow.h \
+    ui/widgets/emojipicker.h \
+    ui/widgets/inlinebanner.h \
+    ui/widgets/sidebarbutton.h \
+    ui/widgets/timerbtn.h
 
 DISTFILES += \
-    config.ini \
+    config.ini
 
-win32:CONFIG(release, debug | release)
-{
-    #指定要拷贝的文件目录为工程目录下release目录下的所有dll、lib文件，例如工程目录在D:\QT\Test
-    #PWD就为D:/QT/Test，DllFile = D:/QT/Test/release/*.dll
+win32 {
     TargetConfig = $${PWD}/config.ini
-    #将输入目录中的"/"替换为"\"
     TargetConfig = $$replace(TargetConfig, /, \\)
-    #将输出目录中的"/"替换为"\"
-    OutputDir =  $${OUT_PWD}/$${DESTDIR}
+    OutputDir = $${OUT_PWD}/$${DESTDIR}
     OutputDir = $$replace(OutputDir, /, \\)
-    //执行copy命令
+    QMAKE_POST_LINK += if not exist \"$$OutputDir\" mkdir \"$$OutputDir\" $$escape_expand(\\n\\t)
     QMAKE_POST_LINK += copy /Y \"$$TargetConfig\" \"$$OutputDir\"
+}
+unix {
+    QMAKE_POST_LINK += mkdir -p \"$${OUT_PWD}/$${DESTDIR}\" && cp -f \"$${PWD}/config.ini\" \"$${OUT_PWD}/$${DESTDIR}/config.ini\"
 }
 
 RESOURCES += \
     src.qrc
-

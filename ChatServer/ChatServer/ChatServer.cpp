@@ -16,8 +16,17 @@
 #include"RedisMgr.h"
 #include "ChatServiceImpl.h"
 #include "const.h"
+#include "EtcdRegistry.h"
 #include <filesystem>
 #include "MysqlDao.h"
+#include "Metrics.h"
+#include "MetricsServer.h"
+#include "Tracing.h"
+#include <cstdlib>
+#ifdef IM_WITH_KAFKA
+#include "OutboxPublisher.h"
+#include "DeliveryConsumer.h"
+#endif
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -28,16 +37,16 @@ std::condition_variable cond_quit;
 std::mutex mutex_quit;
 
 //  修复：RAII Redis连接管理类，防止内存泄漏
-class RedisConnectionGuard {
+class SubscriberRedisGuard {
 private:
     redisContext* ctx_;
     
 public:
-    RedisConnectionGuard(const char* host, int port) : ctx_(nullptr) {
+    SubscriberRedisGuard(const char* host, int port) : ctx_(nullptr) {
         ctx_ = redisConnect(host, port);
     }
     
-    ~RedisConnectionGuard() {
+    ~SubscriberRedisGuard() {
         if (ctx_) {
             redisFree(ctx_);
             ctx_ = nullptr;
@@ -45,15 +54,15 @@ public:
     }
     
     // 禁止拷贝
-    RedisConnectionGuard(const RedisConnectionGuard&) = delete;
-    RedisConnectionGuard& operator=(const RedisConnectionGuard&) = delete;
+    SubscriberRedisGuard(const SubscriberRedisGuard&) = delete;
+    SubscriberRedisGuard& operator=(const SubscriberRedisGuard&) = delete;
     
     // 允许移动
-    RedisConnectionGuard(RedisConnectionGuard&& other) noexcept : ctx_(other.ctx_) {
+    SubscriberRedisGuard(SubscriberRedisGuard&& other) noexcept : ctx_(other.ctx_) {
         other.ctx_ = nullptr;
     }
     
-    RedisConnectionGuard& operator=(RedisConnectionGuard&& other) noexcept {
+    SubscriberRedisGuard& operator=(SubscriberRedisGuard&& other) noexcept {
         if (this != &other) {
             if (ctx_) redisFree(ctx_);
             ctx_ = other.ctx_;
@@ -122,8 +131,29 @@ int main()
     std::cout << "trying to load config at: " << (std::filesystem::current_path() / "config_chat2.ini") << std::endl;
 
     auto& cfg = ConfigMgr::Inst();
+    auto tracing_cfg = cfg["Tracing"];
+    const char* tracing_override = std::getenv("IM_TRACING_ENABLED");
+    const bool tracing_enabled = tracing_override
+        ? (std::string(tracing_override) == "true" || std::string(tracing_override) == "1")
+        : cfg["Feature"]["TracingEnabled"] == "true";
+    const char* endpoint_env = std::getenv("OTEL_EXPORTER_OTLP_ENDPOINT");
+    const std::string tracing_endpoint = !tracing_cfg["Endpoint"].empty()
+        ? tracing_cfg["Endpoint"]
+        : (endpoint_env ? endpoint_env : "http://127.0.0.1:4318/v1/traces");
+    std::string tracing_error;
+    if (!im::tracing::Init(tracing_enabled, tracing_endpoint, "chat-server", tracing_error)) {
+        std::cerr << "[Tracing] disabled: " << tracing_error << std::endl;
+    }
+    std::atexit(im::tracing::Shutdown);
     auto server_name = cfg["SelfServer"]["Name"];
     std::transform(server_name.begin(), server_name.end(), server_name.begin(), ::tolower);
+
+    std::unique_ptr<MetricsServer> metrics_server;
+
+#ifdef IM_WITH_KAFKA
+    std::unique_ptr<OutboxPublisher> outbox_publisher;
+    std::unique_ptr<DeliveryConsumer> delivery_consumer;
+#endif
 
     try {
         // 初始化 MySQL 连接池
@@ -139,6 +169,18 @@ int main()
         size_t mysql_pool_size = std::max(16u, std::thread::hardware_concurrency() * 2);
         std::cout << "[ChatServer] MySQL pool size: " << mysql_pool_size << std::endl;
         mysqlPool->Init(mysql_url, mysql_user, mysql_passwd, mysql_schema, mysql_pool_size);
+
+        auto metrics_cfg = cfg["Metrics"];
+        if (metrics_cfg["Enabled"] == "true") {
+            const int metrics_port = std::stoi(metrics_cfg["Port"]);
+            metrics_server = std::make_unique<MetricsServer>();
+            std::string metrics_error;
+            if (!metrics_server->Start(static_cast<std::uint16_t>(metrics_port),
+                                       metrics_error)) {
+                std::cerr << "[Metrics] start failed: " << metrics_error << std::endl;
+                metrics_server.reset();
+            }
+        }
 
         // 获取IO服务池单例
         auto pool = AsioIOServicePool::GetInstance();
@@ -164,6 +206,36 @@ int main()
             grpc_server->Wait(); // 阻塞等待 gRPC 服务器关闭
             });
 
+#ifdef IM_WITH_KAFKA
+        auto feature_cfg = cfg["Feature"];
+        if (feature_cfg["OutboxEnabled"] == "true") {
+            im::mq::KafkaOptions kafka_options;
+            kafka_options.bootstrap_servers = cfg["Kafka"]["Brokers"];
+            kafka_options.client_id = cfg["Kafka"]["ClientId"];
+            kafka_options.group_id = cfg["Kafka"]["GroupId"];
+            outbox_publisher = std::make_unique<OutboxPublisher>();
+            std::string outbox_error;
+            if (!outbox_publisher->Start(kafka_options, outbox_error)) {
+                std::cerr << "[Outbox] start failed: " << outbox_error << std::endl;
+                outbox_publisher.reset();
+            }
+        }
+
+        if (feature_cfg["DeliveryMode"] == "kafka") {
+            im::mq::KafkaOptions kafka_options;
+            kafka_options.bootstrap_servers = cfg["Kafka"]["Brokers"];
+            kafka_options.client_id = cfg["Kafka"]["ClientId"];
+            kafka_options.group_id = cfg["Kafka"]["GroupId"];
+            delivery_consumer = std::make_unique<DeliveryConsumer>();
+            std::string delivery_error;
+            if (!delivery_consumer->Start(kafka_options, server_name,
+                                          delivery_error)) {
+                std::cerr << "[Delivery] start failed: " << delivery_error << std::endl;
+                delivery_consumer.reset();
+            }
+        }
+#endif
+
         // 在独立线程中订阅 Redis 事件，并下发 TCP 通知
         std::thread redis_sub_thread([]() {
             auto& cfg = ConfigMgr::Inst();
@@ -176,7 +248,7 @@ int main()
 
             while (!bstop.load()) {
                 //  修复：使用RAII管理Redis连接，防止异常时内存泄漏
-                RedisConnectionGuard redis_guard(host.c_str(), port);
+                SubscriberRedisGuard redis_guard(host.c_str(), port);
                 if (!redis_guard) {
                     std::cout << "[FriendNotify][Chat][Redis] connect failed host=" << host << ":" << port << std::endl;
                     std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -331,7 +403,7 @@ int main()
                     }
                 }
 
-                //  修复：移除手动redisFree，由RAII自动管理（RedisConnectionGuard析构时自动释放）
+                //  修复：移除手动redisFree，由RAII自动管理（SubscriberRedisGuard析构时自动释放）
                 if (!bstop.load()) {
                     std::this_thread::sleep_for(std::chrono::seconds(2));
                 }
@@ -348,12 +420,10 @@ int main()
         signals.async_wait([&](const boost::system::error_code& ec, int signo) {
             if (!ec) {
                 std::cout << "signal " << signo << " received, stopping..." << std::endl;
-                // 停止 pool，同时 stop io_context 并 join 线程
-                pool->Stop();
-
-                // 通知主线程退出
+                // 信号回调运行在 IO 线程上：只置标志并唤醒主线程。
+                // gRPC Shutdown / IO 池 join 等阻塞操作必须由主线程执行，
+                // 否则会卡住信号线程并导致主线程永远等不到 notify。
                 bstop.store(true);
-                grpc_server->Shutdown(); // 关闭 gRPC 服务器
                 cond_quit.notify_one();
             }
             else {
@@ -385,17 +455,81 @@ int main()
         // 从 pool 的 io_context 创建 CServer，确保 CServer 使用该 io_context
         CServer s(io_context, static_cast<unsigned short>(port));
 
+        // etcd 服务注册（可选）：把本实例的 host/port 写入带租约的 key，
+        // StatusServer 通过 Discover 只看到存活实例。
+        std::unique_ptr<im::registry::ServiceRegistry> service_registry;
+        const char* etcd_override = std::getenv("IM_ETCD_ENABLED");
+        const bool etcd_enabled = etcd_override
+            ? (std::string(etcd_override) == "true" || std::string(etcd_override) == "1")
+            : cfg["Feature"]["EtcdEnabled"] == "true";
+        if (etcd_enabled) {
+            const char* endpoint_env = std::getenv("IM_ETCD_ENDPOINT");
+            const std::string etcd_endpoint = !cfg["Etcd"]["Endpoints"].empty()
+                ? cfg["Etcd"]["Endpoints"]
+                : (endpoint_env ? endpoint_env : "http://127.0.0.1:12379");
+            service_registry = std::make_unique<im::registry::ServiceRegistry>(
+                etcd_endpoint, "chatserver", server_name,
+                cfg["SelfServer"]["Host"], port, 10);
+            std::string registry_error;
+            if (!service_registry->Start(registry_error)) {
+                std::cerr << "[Etcd] registration failed: " << registry_error << std::endl;
+                service_registry.reset();
+            }
+            else {
+                std::cout << "[Etcd] registered chatserver/" << server_name
+                    << " at " << etcd_endpoint << std::endl;
+            }
+        }
+
         // 主线程阻塞等待 signal 回通知退出
         std::unique_lock<std::mutex> lk(mutex_quit);
         std::cout << "About to wait on cond_quit\n";
         cond_quit.wait(lk, [&] { return bstop.load(); });
 
+        // 主线程先停止 acceptor，再关闭 gRPC、停止 IO 池。
+        // Stop() 幂等，析构时再次调用安全。
+        s.Stop();
+        std::cout << "[Shutdown] acceptor stopped" << std::endl;
+        if (grpc_server) {
+            grpc_server->Shutdown();
+        }
+        std::cout << "[Shutdown] grpc stopped" << std::endl;
+        pool->Stop();
+        std::cout << "[Shutdown] io pool stopped" << std::endl;
+
+        if (service_registry) {
+            service_registry->Stop();
+            service_registry.reset();
+        }
+        std::cout << "[Shutdown] registry stopped" << std::endl;
+
+        if (metrics_server) {
+            metrics_server->Stop();
+        }
+        std::cout << "[Shutdown] metrics stopped" << std::endl;
+
+        // 停止 outbox publisher，确保不再访问 MySQL/Kafka
+#ifdef IM_WITH_KAFKA
+        if (delivery_consumer) {
+            delivery_consumer->Stop();
+        }
+        std::cout << "[Shutdown] delivery stopped" << std::endl;
+        if (outbox_publisher) {
+            outbox_publisher->Stop();
+        }
+        std::cout << "[Shutdown] outbox stopped" << std::endl;
+#endif
+
         // 清理资源
         RedisMgr::GetInstance()->HDel(LOGIN_COUNT, server_name);
+        std::cout << "[Shutdown] redis hdel done" << std::endl;
         RedisMgr::GetInstance()->Close();
+        std::cout << "[Shutdown] redis closed" << std::endl;
         grpc_server_thread.join(); // 等待 gRPC 线程退出
+        std::cout << "[Shutdown] grpc thread joined" << std::endl;
         // [FriendNotify]
         if (redis_sub_thread.joinable()) redis_sub_thread.join();
+        std::cout << "[Shutdown] redis subscriber joined" << std::endl;
 
         std::cout << "Woke from cond_quit wait, bstop=" << bstop.load() << "\n";
         std::cout << "Server exiting normally." << std::endl;

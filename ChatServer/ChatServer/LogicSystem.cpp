@@ -3,20 +3,36 @@
 #include "MysqlMgr.h"
 #include "UserMgr.h"
 #include "AsyncDBPool.h"
+#include "ConfigMgr.h"
+#include "Tracing.h"
+#include "JwtKeys.h"
+#include "JwtVerifier.h"
+#include "Metrics.h"
+#include <chrono>
+#include <algorithm>
 
 #include "ChatGrpcClient.h"
+#include <cstdlib>
 
 // 析构函数：清理资源
 // 
 // 实现逻辑：
 //   1. 设置停止标志
-//   2. 通知工作线程退出
-//   3. 等待工作线程结束
+//   2. 通知所有 worker 退出并 drain 各自队列
+//   3. 等待所有 worker 结束
 LogicSystem::~LogicSystem()
 {
-	_b_stop = true;
-	_consume.notify_one();
-	_worker_thread.join();
+	_b_stop.store(true);
+	for (auto& shard : _shards) {
+		if (shard) {
+			shard->cv.notify_all();
+		}
+	}
+	for (auto& shard : _shards) {
+		if (shard && shard->thread.joinable()) {
+			shard->thread.join();
+		}
+	}
 }
 
 // 投递消息到队列
@@ -30,13 +46,19 @@ LogicSystem::~LogicSystem()
 //   3. 如果队列只有一条消息，通知工作线程处理
 void LogicSystem::PostMsgToQue(std::shared_ptr<LogicNode> msg)
 {
-	std::unique_lock<std::mutex> unique_lk(_mutex);
-	_msg_que.push(msg);
-
-	// 如果队列只有一条消息，通知工作线程
-	if (_msg_que.size() == 1) {
-		_consume.notify_one();
+	if (!msg || _shards.empty() || _b_stop.load()) {
+		return;
 	}
+
+	const std::string session_id =
+		msg->_session ? msg->_session->GetSessionId() : std::string{};
+	WorkerShard& shard = *_shards[ShardIndex(session_id)];
+
+	{
+		std::lock_guard<std::mutex> lock(shard.mutex);
+		shard.queue.push(std::move(msg));
+	}
+	shard.cv.notify_one();
 }
 
 // 构造函数：初始化逻辑系统
@@ -45,8 +67,64 @@ void LogicSystem::PostMsgToQue(std::shared_ptr<LogicNode> msg)
 //   1. 注册回调函数
 //   2. 启动工作线程
 LogicSystem::LogicSystem() :_b_stop(false) {
+	try {
+		auto& cfg = ConfigMgr::Inst();
+		auto feature_cfg = cfg["Feature"];
+		auto jwt_cfg = cfg["Jwt"];
+		if (feature_cfg["JwtEnabled"] == "true") {
+			im::auth::JwtConfig jwt;
+			jwt.issuer = jwt_cfg["Issuer"];
+			jwt.audience = jwt_cfg["Audience"];
+			jwt.key_id = jwt_cfg["KeyId"];
+			jwt.public_key_pem = im::auth::ReadPemFile(jwt_cfg["PublicKeyPath"]);
+			const std::string skew = jwt_cfg["ClockSkewSeconds"];
+			if (!skew.empty()) {
+				jwt.clock_skew_seconds = std::stoi(skew);
+			}
+			_jwt_verifier = std::make_unique<im::auth::JwtVerifier>(jwt);
+			std::cout << "[Auth] ChatServer JWT enabled, issuer=" << jwt.issuer
+				<< " audience=" << jwt.audience << " kid=" << jwt.key_id << std::endl;
+		}
+	}
+	catch (const std::exception& e) {
+		std::cerr << "[Auth] ChatServer JWT init failed, fallback to Redis token: "
+			<< e.what() << std::endl;
+		_jwt_verifier.reset();
+	}
+
 	RegisterCallBacks();
-	_worker_thread = std::thread(&LogicSystem::DealMsg, this);
+
+	// Worker 数量：IM_CHAT_WORKERS 优先，其次 [Feature] ChatWorkers，
+	// 默认 min(8, max(2, hardware_concurrency))；设为 1 即恢复旧的单线程行为。
+	std::size_t workers = 0;
+	const char* worker_env = std::getenv("IM_CHAT_WORKERS");
+	if (worker_env && *worker_env) {
+		try { workers = static_cast<std::size_t>(std::stoul(worker_env)); }
+		catch (...) { workers = 0; }
+	}
+	if (workers == 0) {
+		const std::string configured = ConfigMgr::Inst()["Feature"]["ChatWorkers"];
+		if (!configured.empty()) {
+			try { workers = static_cast<std::size_t>(std::stoul(configured)); }
+			catch (...) { workers = 0; }
+		}
+	}
+	if (workers == 0) {
+		const unsigned hw = std::thread::hardware_concurrency();
+		workers = std::max<std::size_t>(2, std::min<std::size_t>(8, hw ? hw : 4));
+	}
+	workers = std::min<std::size_t>(workers, 32);
+
+	_shards.reserve(workers);
+	for (std::size_t i = 0; i < workers; ++i) {
+		_shards.push_back(std::make_unique<WorkerShard>());
+	}
+	for (auto& shard : _shards) {
+		WorkerShard* raw = shard.get();
+		shard->thread = std::thread(&LogicSystem::DealMsg, this, raw);
+	}
+	std::cout << "[LogicSystem] worker shards=" << _shards.size() << std::endl;
+
 	AsyncDBPool::GetInstance()->Init();
 }
 
@@ -87,30 +165,37 @@ void LogicSystem::LoginHandler(std::shared_ptr<CSession> session, const short& m
 	Json::Reader reader;
 	Json::Value root;
 	reader.parse(msg_data, root);
+	auto trace_span = im::tracing::StartSpan("tcp.login", root.get("traceparent", "").asString());
 	int uid = root["uid"].asInt();
-	std::string token = root["token"].asString();
-	std::cout << "[LoginHandler] recv uid=" << uid << " token=" << token << std::endl;
+	std::cout << "[LoginHandler] recv uid=" << uid << std::endl;
 
 	Json::Value rtvalue;
-	// 校验 token 是否存在于 redis
-	std::string uid_str = std::to_string(uid);
-	std::string token_key = USERTOKENPREFIX + uid_str;
-	std::string token_value;
-	bool success = RedisMgr::GetInstance()->Get(token_key, token_value);
-	if (!success) {
-		rtvalue["error"] = ErrorCodes::UidInvalid;
-		std::string return_str = rtvalue.toStyledString();
-		std::cout << "[LoginHandler TEST] send before return, body=" << return_str
-			<< " msgid=" << MSG_CHAT_LOGIN_RSP << std::endl;
-		session->Send(return_str, MSG_CHAT_LOGIN_RSP);
-		return;
+	if (trace_span) {
+		trace_span->SetAttribute("enduser.id", static_cast<std::int64_t>(uid));
+		rtvalue["traceparent"] = trace_span->Traceparent();
 	}
-	// 验证token是否匹配
-	if (token_value != token) {
+	// JWT is mandatory; the legacy Redis utoken path is removed.
+	bool token_ok = false;
+	if (_jwt_verifier) {
+		const std::string access_token = root["access_token"].asString();
+		im::auth::VerifiedJwt verified;
+		std::string error;
+		if (_jwt_verifier->Verify(access_token, verified, error) &&
+			verified.claims.uid == uid &&
+			verified.claims.scope.find("im.message") != std::string::npos) {
+			token_ok = true;
+		}
+		else {
+			std::cout << "[LoginHandler] JWT verify failed: " << error << std::endl;
+		}
+	}
+	else {
+		std::cerr << "[LoginHandler] JWT verifier is not configured" << std::endl;
+	}
+
+	if (!token_ok) {
 		rtvalue["error"] = ErrorCodes::TokenInvalid;
 		std::string return_str = rtvalue.toStyledString();
-		std::cout << "[LoginHandler TEST] send before return, body=" << return_str
-			<< " msgid=" << MSG_CHAT_LOGIN_RSP << std::endl;
 		session->Send(return_str, MSG_CHAT_LOGIN_RSP);
 		return;
 	}
@@ -118,6 +203,7 @@ void LogicSystem::LoginHandler(std::shared_ptr<CSession> session, const short& m
 	// token 验证成功，获取用户信息
 	rtvalue["error"] = ErrorCodes::Success;
 
+	std::string uid_str = std::to_string(uid);
 	std::string base_key = USER_BASE_INFO + uid_str;
 	auto user_info = std::make_shared<UserInfo>();
 	bool b_base = GetBaseInfo(base_key, uid, user_info);
@@ -132,8 +218,7 @@ void LogicSystem::LoginHandler(std::shared_ptr<CSession> session, const short& m
 
 	// 设置返回的用户信息
 	rtvalue["uid"] = uid;
-	rtvalue["pwd"] = user_info->pwd;
-	rtvalue["name"] = user_info->name;
+		rtvalue["name"] = user_info->name;
 	rtvalue["email"] = user_info->email;
 	rtvalue["nick"] = user_info->nick;
 	rtvalue["desc"] = user_info->desc;
@@ -176,31 +261,109 @@ void LogicSystem::DealChatTextMsg(std::shared_ptr<CSession> session, const short
 	Json::Reader reader;
 	Json::Value root;
 	reader.parse(msg_data, root);
-
-	int uid = root["fromuid"].asInt();
-	int touid = root["touid"].asInt();
-	const Json::Value arrays = root["text_array"];
+	auto trace_span = im::tracing::StartSpan("tcp.chat.send", root.get("traceparent", "").asString());
 
 	Json::Value rtvalue;
 	rtvalue["error"] = ErrorCodes::Success;
-	rtvalue["text_array"] = arrays;
+	auto send_response = [&rtvalue, &session]() {
+		session->Send(rtvalue.toStyledString(), ID_TEXT_CHAT_MSG_RSP);
+	};
+
+	// Session binding: never trust uid/fromuid from the request body.
+	const int uid = session->GetUserId();
+	if (uid <= 0) {
+		rtvalue["error"] = ErrorCodes::TokenInvalid;
+		send_response();
+		return;
+	}
+	if (root.isMember("fromuid") && root["fromuid"].asInt() != uid) {
+		std::cout << "[TextChat] reject spoofed fromuid=" << root["fromuid"].asInt()
+			<< " auth_uid=" << uid << std::endl;
+		rtvalue["error"] = ErrorCodes::TokenInvalid;
+		send_response();
+		return;
+	}
+
+	const int touid = root["touid"].asInt();
+	if (trace_span) {
+		trace_span->SetAttribute("enduser.id", static_cast<std::int64_t>(uid));
+		trace_span->SetAttribute("im.recipient.id", static_cast<std::int64_t>(touid));
+		rtvalue["traceparent"] = trace_span->Traceparent();
+	}
+	const Json::Value arrays = root["text_array"];
+	if (touid <= 0 || !arrays.isArray() || arrays.empty()) {
+		rtvalue["error"] = ErrorCodes::Error_Json;
+		send_response();
+		return;
+	}
+
+	std::string client_msg_id = root.get("client_msg_id", "").asString();
+	if (client_msg_id.empty()) {
+		const Json::Value& first = arrays[0];
+		if (first.isMember("client_msg_id")) {
+			client_msg_id = first["client_msg_id"].asString();
+		}
+		else {
+			// Legacy clients send "msgid" (their local UUID/timestamp).
+			client_msg_id = first.get("msgid", "").asString();
+		}
+	}
+	if (client_msg_id.empty()) {
+		static std::atomic<long long> fallback_seq{ 0 };
+		const auto now = std::chrono::system_clock::now().time_since_epoch().count();
+		client_msg_id = "srv-" + std::to_string(uid) + "-" +
+			std::to_string(now) + "-" + std::to_string(++fallback_seq);
+	}
+
+	const std::string conversation_id =
+		std::to_string(std::min(uid, touid)) + ":" + std::to_string(std::max(uid, touid));
+	if (trace_span) trace_span->SetAttribute("im.client_msg_id", client_msg_id);
+
 	rtvalue["fromuid"] = uid;
 	rtvalue["touid"] = touid;
+	rtvalue["client_msg_id"] = client_msg_id;
+	rtvalue["text_array"] = arrays;
 
-	// 统一构造用于下发和持久化的 JSON 文本
-	std::string notify_str_cache = rtvalue.toStyledString();
+	long long server_msg_id = 0;
+	const std::string initial_payload = rtvalue.toStyledString();
 
-	Defer defer([this, &rtvalue, session]() {
-		std::string return_str = rtvalue.toStyledString();
-		session->Send(return_str, ID_TEXT_CHAT_MSG_RSP);
-		});
+	// Build the final payload (with server_msg_id) inside the DB transaction;
+	// the same transaction writes the outbox row when enabled.
+	auto build_final_payload = [&](long long assigned_id) {
+		rtvalue["server_msg_id"] = static_cast<Json::Int64>(assigned_id);
+		Json::Value out_array(Json::arrayValue);
+		for (const auto& txt_obj : arrays) {
+			Json::Value item = txt_obj;
+			item["server_msg_id"] = static_cast<Json::Int64>(assigned_id);
+			item["client_msg_id"] = client_msg_id;
+			out_array.append(item);
+		}
+		rtvalue["text_array"] = out_array;
+		return rtvalue.toStyledString();
+	};
 
-	// 先持久化，再投递。
-	// 无论对方是在线、离线还是跨服，先将消息入库 (Status=0)。
-	// 这样保证了消息不丢失。当对方收到消息回 ACK 时，再将其删除。
-	AsyncDBPool::GetInstance()->PostTask([uid, touid, notify_str_cache]() {
-		MysqlMgr::GetInstance()->SaveChatMessage(uid, touid, notify_str_cache);
-		});
+	auto feature_cfg = ConfigMgr::Inst()["Feature"];
+	const bool write_outbox = feature_cfg["OutboxEnabled"] == "true";
+	if (!MysqlMgr::GetInstance()->SaveChatMessage(
+		uid, touid, client_msg_id, conversation_id, initial_payload,
+		write_outbox, trace_span ? trace_span->Traceparent() : std::string{},
+		build_final_payload, server_msg_id)) {
+		rtvalue["error"] = ErrorCodes::RPCFailed;
+		send_response();
+		return;
+	}
+	if (trace_span) trace_span->SetAttribute("im.server_msg_id", static_cast<std::int64_t>(server_msg_id));
+
+	const std::string notify_str_cache = rtvalue.toStyledString();
+	im::metrics::IncCounter("im_messages_received_total", 1,
+	                        "Total persisted chat messages");
+	rtvalue["error"] = ErrorCodes::Success;
+	send_response();
+
+	// Kafka delivery mode: the DeliveryConsumer owns live delivery.
+	if (ConfigMgr::Inst()["Feature"]["DeliveryMode"] == "kafka") {
+		return;
+	}
 
 	std::string to_ip_key = USERIPPREFIX + std::to_string(touid);
 	std::string to_ip_value;
@@ -219,6 +382,7 @@ void LogicSystem::DealChatTextMsg(std::shared_ptr<CSession> session, const short
 		auto to_sess = UserMgr::GetInstance()->GetSession(touid);
 		if (to_sess) {
 			std::cout << "[TextChat][Route] local deliver TCP 1019 to uid=" << touid
+				<< " server_msg_id=" << server_msg_id
 				<< " body_len=" << notify_str_cache.size() << std::endl;
 			to_sess->Send(notify_str_cache, ID_NOTIFY_TEXT_CHAT_MSG_REQ);
 		}
@@ -236,7 +400,7 @@ void LogicSystem::DealChatTextMsg(std::shared_ptr<CSession> session, const short
 	text_msg_req.set_touid(touid);
 	for (const auto& txt_obj : arrays) {
 		auto content = txt_obj["content"].asString();
-		auto msgid = txt_obj["msgid"].asString();
+		auto msgid = txt_obj.get("client_msg_id", client_msg_id).asString();
 		auto* text_msg = text_msg_req.add_textmsgs();
 		text_msg->set_msgid(msgid);
 		text_msg->set_msgcontent(content);
@@ -250,7 +414,6 @@ void LogicSystem::DealChatTextMsg(std::shared_ptr<CSession> session, const short
 	// 如果RPC调用成功，但业务逻辑返回对方离线
 	if (rsp.error() == ErrorCodes::RecipientOffline) {
 		std::cout << "[TextChat][Route] gRPC target offline, saving to local redis" << std::endl;
-		// 将消息存入本地Redis的离线消息队列（加速拉取）
 		std::string offline_key = OFFLINE_MSG_PREFIX + std::to_string(touid);
 		RedisMgr::GetInstance()->LPush(offline_key, notify_str_cache);
 	}
@@ -261,18 +424,28 @@ void LogicSystem::GetOfflineMsgHandler(std::shared_ptr<CSession> session, const 
 	Json::Reader reader;
 	Json::Value root;
 	reader.parse(msg_data, root);
-	int uid = root["uid"].asInt();
+	auto trace_span = im::tracing::StartSpan("tcp.chat.offline_fetch", root.get("traceparent", "").asString());
 
-	std::cout << "[OfflineMsg] recv get offline msg req, uid=" << uid << std::endl;
+	// Session binding: ignore any uid supplied in the body.
+	const int uid = session->GetUserId();
+	const long long cursor = root.get("cursor", root.get("max_msg_id", 0)).asInt64();
+	if (uid <= 0) {
+		std::cout << "[OfflineMsg] reject unauthenticated session" << std::endl;
+		return;
+	}
+
+	std::cout << "[OfflineMsg] recv get offline msg req, uid=" << uid
+		<< " cursor=" << cursor << std::endl;
 
 	std::string offline_key = OFFLINE_MSG_PREFIX + std::to_string(uid);
 
 	// 使用 weak_ptr 防止回调时 session 已销毁
 	std::weak_ptr<CSession> weak_sess = session;
+	const std::string traceparent = trace_span ? trace_span->Traceparent() : std::string{};
 
 	// 投递异步任务到 DB 线程池
-	AsyncDBPool::GetInstance()->PostTask([uid, offline_key, weak_sess]() {
-		// 在 DB 线程中执行
+	AsyncDBPool::GetInstance()->PostTask([uid, cursor, offline_key, weak_sess, traceparent]() {
+		auto db_span = im::tracing::StartSpan("mysql.chat.offline_fetch", traceparent);
 		std::shared_ptr<CSession> shared_sess = weak_sess.lock();
 		if (!shared_sess) {
 			std::cout << "[OfflineMsg][Async] session expired, abort db query for uid=" << uid << std::endl;
@@ -281,20 +454,15 @@ void LogicSystem::GetOfflineMsgHandler(std::shared_ptr<CSession> session, const 
 
 		std::vector<long long> ids;
 		std::vector<std::string> db_payloads;
-		
-		// 当前逻辑只在返回 true 时下发离线消息；如果 DB 出现异常导致返回 false，
-		// 不会向客户端返回任何错误信息，也没有做重试控制（例如指数退避重试）。
-		// 阻塞式查询，但现在是在 Worker 线程中，不会阻塞主 Logic 线程
-		if (MysqlMgr::GetInstance()->GetUnreadChatMessages(uid, ids, db_payloads)) {
-			std::cout << "[OfflineMsg][Async] get " << db_payloads.size() << " unread messages for uid=" << uid << std::endl;
-			
+		if (MysqlMgr::GetInstance()->GetUnreadChatMessages(uid, cursor, 50, ids, db_payloads)) {
+			std::cout << "[OfflineMsg][Async] get " << db_payloads.size()
+				<< " unread messages for uid=" << uid << " cursor=" << cursor << std::endl;
+
 			for (const auto& payload : db_payloads) {
 				shared_sess->Send(payload, ID_NOTIFY_TEXT_CHAT_MSG_REQ);
 			}
 
-			// 消息已从 MySQL 下发，清理 Redis 缓存 key，避免无限堆积
-			// 注意：真正的"已读"由客户端 ACK（OfflineMsgAckHandler）驱动，
-			// 这里只是清理加速缓存，不影响消息可靠性
+			// 消息已从 MySQL 下发，清理 Redis 缓存 key；真正已读仍由 ACK 驱动
 			RedisMgr::GetInstance()->Del(offline_key);
 			std::cout << "[OfflineMsg][Async] cleared redis cache key=" << offline_key << std::endl;
 		}
@@ -306,15 +474,34 @@ void LogicSystem::OfflineMsgAckHandler(std::shared_ptr<CSession> session, const 
 	Json::Reader reader;
 	Json::Value root;
 	reader.parse(msg_data, root);
-	// 客户端回包格式: { "uid": 1001, "max_msg_id": 10005 }
-	int uid = root["uid"].asInt();
-	long long max_msg_id = root["max_msg_id"].asInt64();
-	
-	std::cout << "[OfflineMsg][Ack] recv ack for uid=" << uid << " max_msg_id=" << max_msg_id << std::endl;
+	auto trace_span = im::tracing::StartSpan("tcp.chat.ack", root.get("traceparent", "").asString());
 
-	// 异步更新 DB 状态
-	AsyncDBPool::GetInstance()->PostTask([uid, max_msg_id]() {
-		MysqlMgr::GetInstance()->AckOfflineMessages(uid, max_msg_id);
+	const int uid = session->GetUserId();
+	if (uid <= 0) {
+		std::cout << "[OfflineMsg][Ack] reject unauthenticated session" << std::endl;
+		return;
+	}
+
+	std::vector<long long> ids;
+	const Json::Value& id_array = root.isMember("ids") ? root["ids"] : root["msg_ids"];
+	if (id_array.isArray()) {
+		for (const auto& item : id_array) {
+			const long long id = item.asInt64();
+			if (id > 0) {
+				ids.push_back(id);
+			}
+		}
+	}
+
+	std::cout << "[OfflineMsg][Ack] uid=" << uid << " ids=" << ids.size() << std::endl;
+	if (ids.empty()) {
+		return;
+	}
+
+	const std::string traceparent = trace_span ? trace_span->Traceparent() : std::string{};
+	AsyncDBPool::GetInstance()->PostTask([uid, ids, traceparent]() {
+		auto db_span = im::tracing::StartSpan("mysql.chat.ack", traceparent);
+		MysqlMgr::GetInstance()->AckOfflineMessages(uid, ids);
 		});
 }
 
@@ -353,7 +540,7 @@ bool LogicSystem::GetBaseInfo(std::string base_key, int uid, std::shared_ptr<Use
 		userinfo->sex = root.isMember("sex") ? root["sex"].asInt() : 0;
 		userinfo->icon = root.isMember("icon") ? root["icon"].asString() : "";
 		std::cout << "user login uid is " << userinfo->uid << " user name is " << userinfo->name
-			<< " user email is " << userinfo->email << " pwd is " << userinfo->pwd << std::endl;
+			<< " user email is " << userinfo->email << std::endl;
 	}
 	else {
 		// Redis 没有数据，从 MySQL 查询
@@ -377,54 +564,53 @@ bool LogicSystem::GetBaseInfo(std::string base_key, int uid, std::shared_ptr<Use
 	return true;
 }
 
-// 处理消息（在工作线程中运行）
+// 处理消息（在 worker 线程中运行）
 // 
-// 实现逻辑：
-//   1. 无限循环，等待消息
-//   2. 队列为空且未停止时，等待条件变量
-//   3. 如果已停止，处理完剩余消息后退出
-//   4. 从队列中取出消息，根据消息ID查找回调函数
-//   5. 调用回调函数处理消息
-void LogicSystem::DealMsg()
+// 每个 shard 一个线程，同一会话的消息只会进入同一个 shard，所以会话内
+// 顺序（登录 -> 发消息 -> 拉取/ACK）与旧实现一致；不同会话可以并行。
+void LogicSystem::DealMsg(WorkerShard* shard)
 {
 	for (;;) {
-		std::unique_lock<std::mutex> unique_lk(_mutex);
+		std::shared_ptr<LogicNode> msg_node;
+		{
+			std::unique_lock<std::mutex> lock(shard->mutex);
+			shard->cv.wait(lock, [this, shard] {
+				return _b_stop.load() || !shard->queue.empty();
+			});
 
-		// 判断队列为空，等待条件变量唤醒
-		while (_msg_que.empty() && !_b_stop) {
-			_consume.wait(unique_lk);
-		}
-
-		// 判断系统为关闭状态，取出消息队列中的所有剩余数据，处理完再退出循环
-		if (_b_stop) {
-			while (!_msg_que.empty()) {
-				auto msg_node = _msg_que.front();
-				std::cout << "recv msg id is" << msg_node->_recvnode->_msg_id << std::endl;
-				auto call_back_iter = _fun_callbacks.find(msg_node->_recvnode->_msg_id);
-				if (call_back_iter == _fun_callbacks.end()) {
-					_msg_que.pop();
-					continue;
+			if (shard->queue.empty()) {
+				if (_b_stop.load()) {
+					break;
 				}
-				call_back_iter->second(msg_node->_session, msg_node->_recvnode->_msg_id,
-					std::string(msg_node->_recvnode->_data, msg_node->_recvnode->_cur_len));
-				_msg_que.pop();
+				continue;
 			}
 
-			break;
+			msg_node = std::move(shard->queue.front());
+			shard->queue.pop();
 		}
 
-		// 如果没有停止，且消息队列不空，取出一条处理
-		auto msg_node = _msg_que.front();
-		std::cout << "recv msg id is" << msg_node->_recvnode->_msg_id << std::endl;
-
-		auto call_back_iter = _fun_callbacks.find(msg_node->_recvnode->_msg_id);
-		if (call_back_iter == _fun_callbacks.end()) {
-			_msg_que.pop();
-			continue;
-		}
-
-		call_back_iter->second(msg_node->_session, msg_node->_recvnode->_msg_id,
-			std::string(msg_node->_recvnode->_data, msg_node->_recvnode->_cur_len));
-		_msg_que.pop();
+		// 回调在锁外执行，避免 DB/Redis 调用阻塞同一 shard 的入队。
+		Dispatch(msg_node);
 	}
+}
+
+void LogicSystem::Dispatch(const std::shared_ptr<LogicNode>& msg_node)
+{
+	if (!msg_node || !msg_node->_recvnode) {
+		return;
+	}
+	auto call_back_iter = _fun_callbacks.find(msg_node->_recvnode->_msg_id);
+	if (call_back_iter == _fun_callbacks.end()) {
+		return;
+	}
+	call_back_iter->second(msg_node->_session, msg_node->_recvnode->_msg_id,
+		std::string(msg_node->_recvnode->_data, msg_node->_recvnode->_cur_len));
+}
+
+std::size_t LogicSystem::ShardIndex(const std::string& session_id) const
+{
+	if (_shards.empty()) {
+		return 0;
+	}
+	return std::hash<std::string>{}(session_id) % _shards.size();
 }

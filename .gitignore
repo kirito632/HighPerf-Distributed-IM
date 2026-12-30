@@ -73,3 +73,30 @@ Thumbs.db
 desktop.ini
 .DS_Store
 build_debug/
+
+# Step 1 test artifacts
+build_test/
+build_ci/
+.venv-test/
+.run-test/
+.pytest_cache/
+__pycache__/
+*.pyc
+
+# Local JWT signing keys (never commit)
+keys/
+
+# OpenTelemetry build tree and local TLS material
+build_otel/
+deploy/nginx/certs/
+
+# Local secrets: VerifyServer SMTP/database credentials
+VerifyServer/config.json
+VerifyServer/node_modules/
+
+# Qt ChatClient local builds and SQLite files
+ChatClient/build*/
+*.pro.user
+*.db
+*.db-wal
+*.db-shm
