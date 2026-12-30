@@ -28,6 +28,8 @@ import base64
 import hashlib
 import json
 import os
+import random
+import select
 import socket
 import statistics
 import struct
@@ -50,6 +52,7 @@ ID_NOTIFY_TEXT_CHAT_MSG_REQ = 1019
 
 DEFAULT_PEER_UID = 2
 CLIENT_MSG_ID_LIMIT = 64
+LATENCY_SAMPLE_LIMIT = 200_000
 
 
 def b64url(data: bytes) -> str:
@@ -177,6 +180,8 @@ class Stats:
     received: int = 0
     errors: dict[str, int] = field(default_factory=dict)
     latencies: list[float] = field(default_factory=list)
+    latency_count: int = 0
+    latency_max: float = 0.0
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def error(self, name: str) -> None:
@@ -184,8 +189,15 @@ class Stats:
             self.errors[name] = self.errors.get(name, 0) + 1
 
     def add_latency(self, value: float) -> None:
-        if len(self.latencies) < 200_000:
-            self.latencies.append(value)
+        with self.lock:
+            self.latency_count += 1
+            self.latency_max = max(self.latency_max, value)
+            if len(self.latencies) < LATENCY_SAMPLE_LIMIT:
+                self.latencies.append(value)
+            else:
+                index = random.randrange(self.latency_count)
+                if index < len(self.latencies):
+                    self.latencies[index] = value
 
 
 def percentile(values: list[float], quantile: float) -> float:
@@ -199,7 +211,7 @@ def percentile(values: list[float], quantile: float) -> float:
 class ChatWorker(threading.Thread):
     def __init__(self, uid: int, token: str, host: str, port: int,
                  duration: float, stats: Stats, barrier: threading.Barrier,
-                 peer: int, content: str):
+                 peer: int, content: str, interval: float):
         super().__init__(daemon=True)
         self.uid = uid
         self.token = token
@@ -210,6 +222,7 @@ class ChatWorker(threading.Thread):
         self.barrier = barrier
         self.peer = peer
         self.content = content
+        self.interval = interval
         self.sock: socket.socket | None = None
         self.ready = False
 
@@ -228,7 +241,14 @@ class ChatWorker(threading.Thread):
             pass
 
         deadline = time.perf_counter() + self.duration
+        next_send = time.perf_counter()
         while time.perf_counter() < deadline:
+            if next_send > deadline:
+                break
+            if next_send > time.perf_counter():
+                time.sleep(next_send - time.perf_counter())
+            if self.interval:
+                next_send += self.interval
             client_msg_id = uuid.uuid4().hex
             payload = make_text_payload(self.uid, self.peer, self.content,
                                         client_msg_id)
@@ -291,6 +311,48 @@ class HttpWorker(threading.Thread):
                     self.stats.error(f"http:{response.status_code}")
             except Exception as exc:  # noqa: BLE001
                 self.stats.error(f"http:{type(exc).__name__}")
+
+
+class ConnectionWorker(threading.Thread):
+    def __init__(self, uid: int, token: str, host: str, port: int,
+                 duration: float, barrier: threading.Barrier):
+        super().__init__(daemon=True)
+        self.uid = uid
+        self.token = token
+        self.host = host
+        self.port = port
+        self.duration = duration
+        self.barrier = barrier
+        self.ready = False
+        self.alive_at_end = False
+        self.error = ""
+
+    def run(self) -> None:
+        sock = None
+        try:
+            sock = chat_login(self.host, self.port, self.uid, self.token)
+            self.ready = True
+        except Exception as exc:  # noqa: BLE001
+            self.error = f"login:{type(exc).__name__}"
+            self.barrier.wait(timeout=30)
+            return
+
+        try:
+            self.barrier.wait(timeout=30)
+            deadline = time.perf_counter() + self.duration
+            while time.perf_counter() < deadline:
+                readable, _, _ = select.select([sock], [], [], 0.5)
+                if readable:
+                    if not sock.recv(1, socket.MSG_PEEK):
+                        self.error = "peer_closed"
+                        return
+                    self.error = "unexpected_data"
+                    return
+            self.alive_at_end = True
+        except Exception as exc:  # noqa: BLE001
+            self.error = f"connection:{type(exc).__name__}"
+        finally:
+            sock.close()
 
 
 def read_proc(pid: int) -> tuple[float, int]:
@@ -364,21 +426,24 @@ def run_mode(args) -> dict:
             for index in range(args.connections)
         ]
         stats = Stats()
-        barrier = threading.Barrier(args.connections)
+        start_at: list[float] = []
+        barrier = threading.Barrier(
+            args.connections, action=lambda: start_at.append(time.perf_counter()))
         workers = [
             ChatWorker(args.start_uid + index, tokens[index], args.host,
                        args.port, args.duration, stats, barrier, args.peer,
-                       args.content)
+                       args.content, args.interval)
             for index in range(args.connections)
         ]
         sampler = Sampler(parse_pids(args.pids))
         sampler.start()
-        started = time.perf_counter()
         for worker in workers:
             worker.start()
         for worker in workers:
             worker.join(timeout=args.duration + 30)
-        elapsed = time.perf_counter() - started
+        if any(worker.is_alive() for worker in workers):
+            raise RuntimeError("chat load workers did not finish; result is incomplete")
+        elapsed = time.perf_counter() - start_at[0]
         resources = sampler.stop()
         return summarize(stats, elapsed, args, resources,
                          connected=sum(1 for worker in workers if worker.ready))
@@ -386,21 +451,60 @@ def run_mode(args) -> dict:
     if args.mode == "http":
         token = mint_token(args.key, 1, args.kid)
         stats = Stats()
-        barrier = threading.Barrier(args.threads)
+        start_at: list[float] = []
+        barrier = threading.Barrier(
+            args.threads, action=lambda: start_at.append(time.perf_counter()))
         workers = [
             HttpWorker(args.gate_url, token, args.duration, stats, barrier)
             for _ in range(args.threads)
         ]
         sampler = Sampler(parse_pids(args.pids))
         sampler.start()
-        started = time.perf_counter()
         for worker in workers:
             worker.start()
         for worker in workers:
             worker.join(timeout=args.duration + 30)
-        elapsed = time.perf_counter() - started
+        if any(worker.is_alive() for worker in workers):
+            raise RuntimeError("HTTP load workers did not finish; result is incomplete")
+        elapsed = time.perf_counter() - start_at[0]
         resources = sampler.stop()
         return summarize(stats, elapsed, args, resources, connected=args.threads)
+
+    if args.mode == "connections":
+        ensure_users(args.connections, args.start_uid, "load", args.password)
+        tokens = [mint_token(args.key, args.start_uid + index, args.kid)
+                  for index in range(args.connections)]
+        start_at: list[float] = []
+        barrier = threading.Barrier(
+            args.connections, action=lambda: start_at.append(time.perf_counter()))
+        workers = [
+            ConnectionWorker(args.start_uid + index, tokens[index], args.host,
+                             args.port, args.duration, barrier)
+            for index in range(args.connections)
+        ]
+        sampler = Sampler(parse_pids(args.pids))
+        sampler.start()
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=args.duration + 30)
+        if any(worker.is_alive() for worker in workers):
+            raise RuntimeError("connection workers did not finish; result is incomplete")
+        elapsed = time.perf_counter() - start_at[0]
+        resources = sampler.stop()
+        errors: dict[str, int] = {}
+        for worker in workers:
+            if worker.error:
+                errors[worker.error] = errors.get(worker.error, 0) + 1
+        return {
+            "mode": args.mode,
+            "requested": args.connections,
+            "authenticated": sum(worker.ready for worker in workers),
+            "alive_at_end": sum(worker.alive_at_end for worker in workers),
+            "errors": errors,
+            "duration_s": round(elapsed, 2),
+            "resources": resources,
+        }
 
     if args.mode == "delivery":
         return run_delivery(args)
@@ -503,7 +607,9 @@ def summarize(stats: Stats, elapsed: float, args, resources: dict,
         "latency_p50_ms": round(percentile(latencies, 0.50) * 1000, 2),
         "latency_p95_ms": round(percentile(latencies, 0.95) * 1000, 2),
         "latency_p99_ms": round(percentile(latencies, 0.99) * 1000, 2),
-        "latency_max_ms": round(max(latencies) * 1000, 2) if latencies else 0,
+        "latency_max_ms": round(stats.latency_max * 1000, 2),
+        "latency_samples": stats.latency_count,
+        "latency_sampled": len(latencies),
         "resources": resources,
     }
 
@@ -521,10 +627,12 @@ def parse_pids(value: str) -> dict[str, int]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["chat", "http", "delivery"])
+    parser.add_argument("mode", choices=["chat", "http", "delivery", "connections"])
     parser.add_argument("--connections", type=int, default=10)
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--duration", type=float, default=10.0)
+    parser.add_argument("--interval", type=float, default=0.0,
+                        help="minimum spacing between message starts per connection")
     parser.add_argument("--messages", type=int, default=200)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18090)
@@ -537,10 +645,37 @@ def main() -> None:
     parser.add_argument("--content", default="load-test-message")
     parser.add_argument("--pids", default="")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--output", help="write the result JSON to this path")
 
     args = parser.parse_args()
+    if args.duration <= 0 or args.interval < 0:
+        parser.error("duration must be positive and interval must be non-negative")
+    if args.mode in ("chat", "connections") and args.connections < 1:
+        parser.error("connections must be at least 1")
+    if args.mode == "http" and args.threads < 1:
+        parser.error("threads must be at least 1")
+    if args.mode == "delivery" and args.messages < 1:
+        parser.error("messages must be at least 1")
     result = run_mode(args)
     result["timestamp"] = datetime.now(timezone.utc).isoformat()
+    result["pids"] = args.pids
+    if args.mode == "http":
+        result["target"] = args.gate_url
+    else:
+        result["host"] = args.host
+        result["port"] = args.port
+    if args.mode in ("chat", "http", "connections"):
+        result["requested_duration_s"] = args.duration
+    if args.mode in ("chat", "connections"):
+        result["start_uid"] = args.start_uid
+    if args.mode == "chat":
+        result["peer_uid"] = args.peer
+    if args.mode == "delivery":
+        result["sender_uid"] = 1
+        result["receiver_uid"] = 2
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as handle:
+            json.dump(result, handle, ensure_ascii=False, indent=2)
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:

@@ -439,29 +439,19 @@ bool MysqlDao::SaveChatMessage(int fromUid, int toUid,
     try {
         con->setAutoCommit(false);
         std::unique_ptr<sql::PreparedStatement> pstmt(
-            con->prepareStatement(
-                "INSERT INTO messages "
-                "(from_uid, to_uid, payload, client_msg_id, conversation_id, status, create_time) "
-                "VALUES (?, ?, ?, ?, ?, 0, NOW()) "
-                "ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id)")
-        );
+            con->prepareStatement("CALL save_chat_message_begin(?,?,?,?,?)"));
         pstmt->setInt(1, fromUid);
         pstmt->setInt(2, toUid);
         pstmt->setString(3, initialPayload);
         pstmt->setString(4, clientMsgId);
         pstmt->setString(5, conversationId);
-        pstmt->executeUpdate();
-
-        {
-            std::unique_ptr<sql::PreparedStatement> lookup(
-                con->prepareStatement(
-                    "SELECT id FROM messages WHERE from_uid=? AND client_msg_id=? LIMIT 1"));
-            lookup->setInt(1, fromUid);
-            lookup->setString(2, clientMsgId);
-            std::unique_ptr<sql::ResultSet> res(lookup->executeQuery());
-            if (res->next()) {
-                serverMsgId = res->getInt64(1);
+        bool hasResults = pstmt->execute();
+        while (hasResults) {
+            std::unique_ptr<sql::ResultSet> res(pstmt->getResultSet());
+            if (res && res->next()) {
+                serverMsgId = res->getInt64("id");
             }
+            hasResults = pstmt->getMoreResults();
         }
         if (serverMsgId <= 0) {
             con->rollback();
@@ -471,28 +461,19 @@ bool MysqlDao::SaveChatMessage(int fromUid, int toUid,
 
         const std::string final_payload =
             finalPayload ? finalPayload(serverMsgId) : initialPayload;
-        {
-            std::unique_ptr<sql::PreparedStatement> update(
-                con->prepareStatement("UPDATE messages SET payload=? WHERE id=?"));
-            update->setString(1, final_payload);
-            update->setInt64(2, serverMsgId);
-            update->executeUpdate();
-        }
-
-        if (writeOutbox) {
-            const std::string event_id =
-                "message:" + std::to_string(serverMsgId) + ":created";
-            std::unique_ptr<sql::PreparedStatement> outbox(
-                con->prepareStatement(
-                    "INSERT INTO outbox "
-                    "(event_id, aggregate_type, aggregate_id, event_type, payload, traceparent, status, available_at, created_at) "
-                    "VALUES (?, 'message', ?, 'MessageCreated', ?, ?, 0, NOW(), NOW()) "
-                    "ON DUPLICATE KEY UPDATE payload=VALUES(payload), available_at=NOW()"));
-            outbox->setString(1, event_id);
-            outbox->setString(2, std::to_string(serverMsgId));
-            outbox->setString(3, final_payload);
-            outbox->setString(4, traceparent);
-            outbox->executeUpdate();
+        std::unique_ptr<sql::PreparedStatement> finish(
+            con->prepareStatement("CALL save_chat_message_finish(?,?,?,?)"));
+        finish->setInt64(1, serverMsgId);
+        finish->setString(2, final_payload);
+        finish->setBoolean(3, writeOutbox);
+        finish->setString(4, traceparent);
+        bool finishHasResults = finish->execute();
+        while (true) {
+            if (finishHasResults) {
+                std::unique_ptr<sql::ResultSet> res(finish->getResultSet());
+            }
+            finishHasResults = finish->getMoreResults();
+            if (!finishHasResults) break;
         }
 
         con->commit();
